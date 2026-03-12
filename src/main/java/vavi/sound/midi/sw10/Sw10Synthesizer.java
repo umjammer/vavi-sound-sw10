@@ -6,16 +6,27 @@
 
 package vavi.sound.midi.sw10;
 
-import java.io.IOException;
 import java.io.InputStream;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
-import java.nio.file.Files;
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentLinkedQueue;
+
 import javax.sound.midi.Instrument;
 import javax.sound.midi.MidiChannel;
 import javax.sound.midi.MidiMessage;
@@ -31,12 +42,8 @@ import javax.sound.midi.VoiceStatus;
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.DataLine;
-import javax.sound.sampled.LineUnavailableException;
+import javax.sound.sampled.FloatControl;
 import javax.sound.sampled.SourceDataLine;
-import com.sun.jna.Pointer;
-
-import static vavi.sound.SoundUtil.volume;
-
 
 /**
  * CASIO SW-10 Synthesizer.
@@ -48,17 +55,25 @@ public class Sw10Synthesizer implements Synthesizer {
 
     private static final Logger logger = System.getLogger(Sw10Synthesizer.class.getName());
 
-    private static final Sw10Driver lib = Sw10Driver.INSTANCE;
-
     private boolean isOpen;
     private SourceDataLine line;
     private Thread renderThread;
     private volatile boolean running;
     private final ConcurrentLinkedQueue<MidiMessage> messageQueue = new ConcurrentLinkedQueue<>();
 
-    private static Pointer pData;
+    private final String dataFilePath = System.getProperty("vavi.sound.midi.sw10.datafile", "/usr/local/src/casio_sw-10/ROMSXGM.BIN");
 
-    private final String dataFilePath = System.getProperty("vavi.sound.midi.sw10.datafile", "src/main/resources/ROMSXGM.BIN");
+    private Arena arena;
+    private MemorySegment romData;
+    private MemorySegment midiBuffer;
+    
+    private static long startTime;
+
+    public static int getTime() {
+        return (int) ((System.nanoTime() - startTime) / 1_000_000);
+    }
+
+    private static final String version;
 
     static {
         try {
@@ -76,16 +91,13 @@ public class Sw10Synthesizer implements Synthesizer {
         }
     }
 
-    private static final String version;
-
-    private static class D77Info extends Info {
-
-        protected D77Info() {
-            super("CASIO SW-10", "M-HT / Roman Pauer", "Software Synthesizer for CASIO SW-10", "Version " + version);
+    private static class Sw10Info extends Info {
+        protected Sw10Info() {
+            super("CASIO SW-10", "Roman Pauer", "Software Synthesizer for CASIO SW-10", "Version " + version);
         }
     }
 
-    static final Info info = new D77Info();
+    static final Info info = new Sw10Info();
 
     @Override
     public Info getDeviceInfo() {
@@ -97,75 +109,35 @@ public class Sw10Synthesizer implements Synthesizer {
         if (isOpen) return;
 
         try {
-            lib.D77_InitializePointerOffset();
-
-            if (pData == null) {
-                byte[] data = Files.readAllBytes(Paths.get(dataFilePath));
-                int dataLength = data.length;
-                pData = lib.D77_AllocateMemory(dataLength);
-                if (pData == null) {
-                    throw new MidiUnavailableException("Failed to allocate memory for data file");
-                }
-                pData.write(0, data, 0, dataLength);
-
-                if (lib.D77_InitializeDataFile(pData, dataLength - 4) == 0) {
-                    throw new MidiUnavailableException("Failed to initialize data file");
-                }
+            arena = Arena.ofShared();
+            
+            Path romPath = Paths.get(dataFilePath);
+            try (FileChannel channel = FileChannel.open(romPath, StandardOpenOption.READ)) {
+                romData = channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size(), arena);
             }
 
-            Pointer settingsMemory = lib.D77_AllocateMemory(new D77Driver.D77_SETTINGS().size());
-            if (settingsMemory == null) throw new MidiUnavailableException("Failed to allocate memory for settings");
-            D77Driver.D77_SETTINGS settings = new D77Driver.D77_SETTINGS(settingsMemory);
-
-            settings.dwSamplingFreq = 44100;
-            settings.dwPolyphony = 64;
-            settings.dwCpuLoadL = 60;
-            settings.dwCpuLoadH = 90;
-            settings.dwRevSw = 1;
-            settings.dwChoSw = 1;
-            settings.dwMVol = 100;
-            settings.dwRevAdj = 95;
-            settings.dwChoAdj = 70;
-            settings.dwOutLev = 110;
-            settings.dwRevFb = 95;
-            settings.dwRevDrm = 80;
-            settings.dwResoUpAdj = 40;
-            settings.dwCacheSize = 3;
-            settings.dwTimeReso = 80;
-
-            lib.D77_ValidateSettings(settings);
-
-            if (lib.D77_InitializeSynth(settings.dwSamplingFreq, settings.dwPolyphony, settings.dwTimeReso) == 0) {
-                throw new MidiUnavailableException("Failed to initialize synth");
-            }
-
-            lib.D77_InitializeUnknown(0);
-            lib.D77_InitializeEffect(D77Driver.D77_EFFECT_Reverb, settings.dwRevSw);
-            lib.D77_InitializeEffect(D77Driver.D77_EFFECT_Chorus, settings.dwChoSw);
-            lib.D77_InitializeCpuLoad(settings.dwCpuLoadL, settings.dwCpuLoadH);
-
-            Pointer paramsMemory = lib.D77_AllocateMemory(new D77Driver.D77_PARAMETERS().size());
-            if (paramsMemory == null) throw new MidiUnavailableException("Failed to allocate memory for parameters");
-            D77Driver.D77_PARAMETERS params = new D77Driver.D77_PARAMETERS(paramsMemory);
-
-            params.wChoAdj = (short) settings.dwChoAdj;
-            params.wRevAdj = (short) settings.dwRevAdj;
-            params.wRevDrm = (short) settings.dwRevDrm;
-            params.wRevFb = (short) settings.dwRevFb;
-            params.wOutLev = (short) settings.dwOutLev;
-            params.wResoUpAdj = (short) settings.dwResoUpAdj;
-            lib.D77_InitializeParameters(params);
-
-            lib.D77_InitializeMasterVolume(settings.dwMVol);
-
-            lib.D77_FreeMemory(settingsMemory, settings.size());
-            lib.D77_FreeMemory(paramsMemory, params.size());
-
-            AudioFormat format = new AudioFormat(settings.dwSamplingFreq, 16, 2, true, false);
+            // 1: OutputBuffer, 2: ROMAddress, 3: Frequency, 4: Polyphony, 5: Effect
+            Sw10Driver.setParameter(2, romData.address());
+            
+            midiBuffer = arena.allocate(65536);
+            Sw10Driver.setParameter(1, midiBuffer.address());
+            
+            Sw10Driver.setParameter(3, 2); // 44100 Hz
+            Sw10Driver.setParameter(4, 0x10 + 3); // 64 voices
+            Sw10Driver.setParameter(5, 0x20 + 1); // Reverb 1
+            
+            MethodHandle getHandle = MethodHandles.lookup().findStatic(Sw10Synthesizer.class, "getTime", MethodType.methodType(int.class));
+            MemorySegment getTimeStub = Linker.nativeLinker().upcallStub(getHandle, FunctionDescriptor.of(ValueLayout.JAVA_INT), arena);
+            Sw10Driver.setFuncGetTime(getTimeStub);
+            
+            AudioFormat format = new AudioFormat(44100, 16, 2, true, false);
             DataLine.Info info = new DataLine.Info(SourceDataLine.class, format);
             line = (SourceDataLine) AudioSystem.getLine(info);
-            line.open(format, 8192); // Lower buffer size for lower latency/jitter
+            line.open(format, 8192);
             line.start();
+
+            startTime = System.nanoTime() - 1_000_000_000L; // Offset by 1 second like coredrv
+            Sw10Driver.playbackStart();
 
             running = true;
             renderThread = new Thread(this::renderLoop);
@@ -173,45 +145,44 @@ public class Sw10Synthesizer implements Synthesizer {
             renderThread.start();
 
             isOpen = true;
-        } catch (IOException | LineUnavailableException e) {
+        } catch (Exception e) {
             throw new MidiUnavailableException(e.getMessage());
         }
     }
 
     private void renderLoop() {
-        int samplesPerCall = lib.D77_GetRenderedSamplesPerCall();
-        int bufferSize = samplesPerCall * 2 * 2; // stereo * 16bit
-        Pointer sampleBuffer = lib.D77_AllocateMemory(bufferSize);
-        byte[] byteBuffer = new byte[bufferSize];
+        int outbufCounter = 0;
+        int samplesPerCall = 256 << 2; // frequency = 2
+        int bytesPerCall = 4 * samplesPerCall; // 4096
 
-        try {
+        byte[] byteBuffer = new byte[bytesPerCall];
+        
+        try (Arena renderArena = Arena.ofConfined()) {
+            MemorySegment timeSeg = renderArena.allocate(4);
+            MemorySegment dataSeg = renderArena.allocate(1);
+
             while (running) {
                 MidiMessage message;
                 while ((message = messageQueue.poll()) != null) {
-                    if (message instanceof ShortMessage sm) {
-                        int packed = (sm.getStatus() & 0xff) | ((sm.getData1() & 0x7f) << 8) | ((sm.getData2() & 0x7f) << 16);
-                        lib.D77_MidiMessageShort(packed);
-                    } else if (message instanceof SysexMessage sysex) {
-                        byte[] data = sysex.getMessage();
-                        Pointer p = lib.D77_AllocateMemory(data.length);
-                        if (p != null) {
-                            p.write(0, data, 0, data.length);
-                            lib.D77_MidiMessageLong(p, data.length);
-                            lib.D77_FreeMemory(p, data.length);
-                        }
+                    byte[] data = message.getMessage();
+                    int time = getTime();
+                    timeSeg.set(ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN), 0, time);
+                    for (byte b : data) {
+                        dataSeg.set(ValueLayout.JAVA_BYTE, 0, b);
+                        Sw10Driver.addMidiData(timeSeg, 4);
+                        Sw10Driver.addMidiData(dataSeg, 1);
                     }
                 }
 
-                if (lib.D77_RenderSamples(sampleBuffer) != 0) {
-                    sampleBuffer.read(0, byteBuffer, 0, bufferSize);
-                    line.write(byteBuffer, 0, byteBuffer.length);
-                } else {
-                    Thread.yield();
-                }
-            }
-        } finally {
-            if (sampleBuffer != null) {
-                lib.D77_FreeMemory(sampleBuffer, bufferSize);
+                Sw10Driver.fillOutputBuffer(outbufCounter);
+                
+                int bufIndex = outbufCounter & 15;
+                MemorySegment subBuffer = midiBuffer.asSlice((long) bufIndex * bytesPerCall, bytesPerCall);
+                MemorySegment.copy(subBuffer, ValueLayout.JAVA_BYTE, 0, byteBuffer, 0, bytesPerCall);
+                
+                line.write(byteBuffer, 0, bytesPerCall);
+                
+                outbufCounter++;
             }
         }
     }
@@ -220,19 +191,7 @@ public class Sw10Synthesizer implements Synthesizer {
     public void close() {
         if (!isOpen) return;
 
-        // Silence the synth
-        for (int i = 0; i < 16; i++) {
-            // All Notes Off (CC 123)
-            int msg = (0xB0 | i) | (123 << 8);
-            lib.D77_MidiMessageShort(msg);
-        }
-        lib.D77_InitializeMasterVolume(0);
-
-        try {
-            Thread.sleep(50);
-        } catch (InterruptedException e) {
-            // ignore
-        }
+        Sw10Driver.playbackStop();
 
         running = false;
         try {
@@ -243,6 +202,10 @@ public class Sw10Synthesizer implements Synthesizer {
         if (line != null) {
             line.stop();
             line.close();
+        }
+        if (arena != null) {
+            arena.close();
+            arena = null;
         }
         isOpen = false;
     }
@@ -269,7 +232,7 @@ public class Sw10Synthesizer implements Synthesizer {
 
     @Override
     public Receiver getReceiver() throws MidiUnavailableException {
-        return new D77Receiver();
+        return new Sw10Receiver();
     }
 
     @Override
@@ -278,7 +241,7 @@ public class Sw10Synthesizer implements Synthesizer {
     }
 
     private Receiver getReceiverImpl() {
-        return new D77Receiver();
+        return new Sw10Receiver();
     }
 
     @Override
@@ -293,7 +256,7 @@ public class Sw10Synthesizer implements Synthesizer {
 
     @Override
     public int getMaxPolyphony() {
-        return 256;
+        return 64;
     }
 
     @Override
@@ -363,7 +326,7 @@ public class Sw10Synthesizer implements Synthesizer {
     public void unloadInstruments(Soundbank soundbank, Patch[] patchList) {
     }
 
-    private class D77Receiver implements Receiver {
+    private class Sw10Receiver implements Receiver {
 
         @Override
         public void send(MidiMessage message, long timeStamp) {
@@ -374,16 +337,20 @@ public class Sw10Synthesizer implements Synthesizer {
                     messageQueue.offer(copy);
                 } else if (message instanceof SysexMessage sm) {
                     byte[] data = sm.getData();
-                    switch (data[0]) {
-                        case 0x7f -> { // Universal Realtime
-                            int c = data[1]; // 0x7f: Disregards channel
-                            // Sub-ID, Sub-ID2
-                            if (data[2] == 0x04 && data[3] == 0x01) { // Device Control / Master Volume
-                                float gain = ((data[4] & 0x7f) | ((data[5] & 0x7f) << 7)) / 16383f;
-logger.log(Level.DEBUG, "sysex volume: gain: %4.2f".formatted(gain));
-                                volume(line, gain);
-                                return;
+                    if (data.length > 5 && data[0] == (byte) 0x7f) { // Universal Realtime
+                        int c = data[1]; // 0x7f: Disregards channel
+                        // Sub-ID, Sub-ID2
+                        if (data[2] == 0x04 && data[3] == 0x01) { // Device Control / Master Volume
+                            float gain = ((data[4] & 0x7f) | ((data[5] & 0x7f) << 7)) / 16383f;
+                            logger.log(Level.DEBUG, "sysex volume: gain: %4.2f".formatted(gain));
+                            if (line != null && line.isControlSupported(FloatControl.Type.MASTER_GAIN)) {
+                                FloatControl gainControl = (FloatControl) line.getControl(FloatControl.Type.MASTER_GAIN);
+                                float min = gainControl.getMinimum();
+                                float max = gainControl.getMaximum();
+                                float dB = (float) (Math.log10(gain > 0 ? gain : 0.0001) * 20.0);
+                                gainControl.setValue(Math.max(min, Math.min(max, dB)));
                             }
+                            return;
                         }
                     }
                     SysexMessage copy = new SysexMessage();
