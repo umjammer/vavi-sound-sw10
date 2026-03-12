@@ -1,0 +1,5 @@
+vavi.test.volume.midi=0.5
+
+vavi.sound.midi.sw10.datafile=/usr/local/src/sw10_coredrv/ROMSXGM.BIN
+
+midi=/Users/foo/Music/midi/test.mid
